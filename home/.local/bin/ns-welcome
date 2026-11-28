@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""NULLSPACE startup card — 1-bit, dithered, purple almost never.
+
+  ns-welcome            show it
+  ns-welcome --startup  show only if "show on boot" is ticked
+  NS_SHOT=/tmp/x.png    render offscreen to a PNG (for previews)
+"""
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import GLib, Gtk, Gdk, Pango, PangoCairo  # noqa: E402
+import cairo  # noqa: E402
+
+GLib.set_prgname("ns-welcome")          # Wayland app-id sway matches on
+
+CONF = os.path.expanduser("~/.config/nullspace")
+OPT_OUT = os.path.join(CONF, "no-welcome")
+if "--startup" in sys.argv and os.path.exists(OPT_OUT):
+    sys.exit(0)
+
+# ── palette (see ~/.config/nullspace/PALETTE) ────────────────────────────
+# 1-BIT: neutral greys. OMEN purple shows up on roughly one sweep in twelve.
+VOID, ASH0, ASH1, ASH2, ASH3 = "#000000", "#0a0a0a", "#141414", "#262626", "#5a5a5a"
+MUTE, TEXT, LIT = "#8a8a8a", "#b4b4b4", "#ececec"
+EMBER, GLOW, FLARE = "#2a2a2a", "#9a9a9a", "#e6e6e6"
+OMEN, OMEN_HI = "#6d35d6", "#a27cf0"
+FONT = "Departure Mono"
+
+
+def rgb(h, a=1.0):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)) + (a,)
+
+
+# ── content ──────────────────────────────────────────────────────────────
+KEYS = [
+    ("core", [
+        ("Mod Return", "terminal"),
+        ("Mod `", "drop-down terminal"),
+        ("Mod Space", "launcher"),
+        ("Mod Q", "close window"),
+        ("Mod /", "this card"),
+        ("Mod Esc", "lock"),
+        ("Mod Shift E", "lock / logout / power"),
+    ]),
+    ("move", [
+        ("Mod H J K L", "focus  ← ↓ ↑ →"),
+        ("Mod Shift H J K L", "move window"),
+        ("Mod 1 … 0", "workspace"),
+        ("Mod Shift 1 … 0", "send window there"),
+        ("Mod Tab", "last workspace"),
+        ("Mod A", "focus parent"),
+    ]),
+    ("layout", [
+        ("Mod B · N", "split horiz / vert"),
+        ("Mod E", "toggle split"),
+        ("Mod W", "tabbed"),
+        ("Mod S", "stacked"),
+        ("Mod F", "fullscreen"),
+        ("Mod V", "float / tile"),
+        ("Mod R", "resize mode  (hjkl, Esc)"),
+        ("Mod G", "gaps on / off"),
+    ]),
+    ("stash", [
+        ("Mod Shift -", "hide window in scratchpad"),
+        ("Mod -", "bring it back"),
+        ("Mod Shift V", "clipboard history"),
+        ("Print", "screenshot region"),
+        ("Mod Shift C", "reload config"),
+    ]),
+]
+
+SPACES = [("1", "sh", "shells"), ("2", "src", "editor / code"), ("3", "www", "browser, docs"),
+          ("4", "net", "nmap, wireshark, ssh"), ("5", "ops", "servers, containers"),
+          ("6", "log", "tail -f, journals"), ("7", "lab", "reversing, CTF"),
+          ("8", "vm", "virtual machines"), ("9", "tmp", "scratch"), ("0", "null", "nothing")]
+
+TOOLS = [
+    ("edit", [("nvim", "neovim"), ("hx", "helix"), ("code", "vscode"), ("tmux", "tmux"),
+              ("git", "git"), ("lazygit", "lazygit")]),
+    ("build", [("gcc", "gcc"), ("clang", "clang"), ("python3", "python"), ("node", "node"),
+               ("rustc", "rust"), ("go", "go")]),
+    ("net", [("nmap", "nmap"), ("tshark", "wireshark"), ("tcpdump", "tcpdump"), ("nc", "netcat"),
+             ("socat", "socat"), ("mitmproxy", "mitmproxy")]),
+    ("reverse", [("gdb", "gdb"), ("r2", "radare2"), ("ghidra", "ghidra"), ("strace", "strace"),
+                 ("ltrace", "ltrace"), ("binwalk", "binwalk")]),
+    ("crack", [("john", "john"), ("hashcat", "hashcat"), ("sqlmap", "sqlmap"),
+               ("hydra", "hydra"), ("ffuf", "ffuf"), ("gobuster", "gobuster")]),
+    ("shell", [("rg", "ripgrep"), ("fd", "fd"), ("fzf", "fzf"), ("jq", "jq"),
+               ("hexyl", "hexyl"), ("bat", "bat")]),
+]
+
+FILES = [
+    ("~/.config/nullspace/sway/config", "keys, rules, colours, startup"),
+    ("~/.config/nullspace/waybar/", "the bar"),
+    ("~/.config/nullspace/foot.ini", "terminal colours + font"),
+    ("~/.config/nullspace/PALETTE", "every shade in one place"),
+    ("~/.local/bin/ns-*", "lock, drop, power, shot, this card"),
+]
+
+
+# ── live readout ─────────────────────────────────────────────────────────
+def sh(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        return ""
+
+
+def readout():
+    up = float(open("/proc/uptime").read().split()[0])
+    mem = {}
+    for line in open("/proc/meminfo"):
+        k, v = line.split(":")
+        mem[k] = int(v.split()[0])
+    used = (mem["MemTotal"] - mem["MemAvailable"]) / 1048576
+    total = mem["MemTotal"] / 1048576
+    bat = ""
+    for b in ("BAT0", "BAT1"):
+        p = f"/sys/class/power_supply/{b}"
+        if os.path.exists(p):
+            cap = open(f"{p}/capacity").read().strip()
+            st = open(f"{p}/status").read().strip().lower()
+            bat = f"{cap}% {st}"
+    ips = []
+    for line in sh(["ip", "-4", "-o", "addr", "show", "scope", "global"]).splitlines():
+        f = line.split()
+        ips.append(f"{f[1]} {f[3]}")
+    sway = sh(["sway", "--version"]).replace("sway version ", "") or "—"
+    return [
+        ("user", f"{os.environ.get('USER', '?')}@{socket.gethostname()}"),
+        ("kernel", platform.release()),
+        ("sway", sway),
+        ("uptime", f"{int(up // 3600)}h {int(up % 3600 // 60):02d}m"),
+        ("load", " ".join(open("/proc/loadavg").read().split()[:3])),
+        ("mem", f"{used:.1f} / {total:.1f} GiB"),
+        ("power", bat or "ac"),
+        ("net", "  ·  ".join(ips) or "offline"),
+    ]
+
+
+# ── widgets ──────────────────────────────────────────────────────────────
+CSS = f"""
+window.ns, window.ns > * {{ background: {VOID}; }}
+.ns label {{ font-family: "{FONT}"; font-size: 11px; color: {MUTE}; }}
+.ns frame > border {{ border: 1px solid {ASH2}; border-radius: 0; }}
+.ns .box-title {{ color: {ASH3}; }}
+.ns .k {{ color: {TEXT}; background: {ASH0}; padding: 0 5px; }}
+.ns .plus {{ color: {ASH3}; }}
+.ns .desc {{ color: {MUTE}; }}
+.ns .val {{ color: {TEXT}; }}
+.ns .have {{ color: {TEXT}; }}
+.ns .miss {{ color: {ASH3}; }}
+.ns .ws-n {{ color: {ASH3}; }}
+.ns .dot {{ color: {MUTE}; }}
+.ns .ws-name {{ color: {TEXT}; }}
+.ns .mono {{ color: {TEXT}; }}
+.ns .body {{ color: {MUTE}; }}
+.ns .body b {{ color: {TEXT}; }}
+.ns .rule {{ border-top: 1px solid {ASH1}; padding-top: 8px; }}
+.ns .rule-soft {{ border-top: 1px solid {ASH1}; }}
+.ns button {{ background: transparent; border: none; box-shadow: none; border-radius: 0;
+             padding: 2px 8px; min-height: 0; }}
+.ns button label {{ color: {MUTE}; }}
+.ns button:hover {{ background: {ASH0}; }}
+.ns button:hover label {{ color: {TEXT}; }}
+.ns button.tab-on label {{ color: {LIT}; background-image: none; }}
+.ns button.tab-on {{ border-bottom: 1px dotted {MUTE}; }}
+.ns button.run label {{ color: {TEXT}; }}
+.ns button.run:hover label {{ color: {LIT}; }}
+.ns scrollbar, .ns scrollbar trough {{ background: transparent; border: none; }}
+.ns scrollbar slider {{ background: {ASH2}; min-width: 3px; border-radius: 0; }}
+"""
+
+
+def label(text, cls, markup=False, wrap=False, xalign=0.0, select=False):
+    lb = Gtk.Label()
+    (lb.set_markup if markup else lb.set_text)(text)
+    lb.set_xalign(xalign)
+    lb.set_line_wrap(wrap)
+    lb.set_selectable(select)
+    lb.get_style_context().add_class(cls)
+    return lb
+
+
+def tui_box(title, child):
+    frame = Gtk.Frame()
+    t = Gtk.Label(label=f"┤ {title} ├")
+    t.get_style_context().add_class("box-title")
+    frame.set_label_widget(t)
+    frame.set_label_align(0.04, 0.5)
+    for m in ("start", "end"):
+        getattr(child, f"set_margin_{m}")(12)
+    child.set_margin_top(6)
+    child.set_margin_bottom(10)
+    frame.add(child)
+    return frame
+
+
+def keycaps(combo):
+    box = Gtk.Box(spacing=0)
+    parts = combo.split(" ")
+    mods = ("Mod", "Shift", "Ctrl", "Alt")
+    for i, part in enumerate(parts):
+        if part in ("·", "…"):
+            box.pack_start(label(f" {part} ", "plus"), False, False, 0)
+            continue
+        prev = parts[i - 1] if i else None
+        if prev in mods:
+            box.pack_start(label("+", "plus"), False, False, 0)
+        elif prev and prev not in ("·", "…"):
+            box.pack_start(label(" ", "plus"), False, False, 0)
+        box.pack_start(label(part.lower() if len(part) > 1 else part, "k"), False, False, 0)
+    return box
+
+
+def scrolled(child):
+    sw = Gtk.ScrolledWindow()
+    sw.set_shadow_type(Gtk.ShadowType.NONE)
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    for m in ("start", "end"):
+        getattr(child, f"set_margin_{m}")(22)
+    child.set_margin_top(10)
+    child.set_margin_bottom(12)
+    sw.add(child)
+    return sw
+
+
+class Header(Gtk.DrawingArea):
+    """NULLSPACE in near-black, dithered. Every ~9 s a grey shimmer sweeps through;
+    rarely (1 in 12) that sweep is purple. A grey cursor blinks after the prompt. Idle when the window isn't focused."""
+    SWEEP_EVERY, SWEEP_LEN = 9.0, 1.8
+
+    def __init__(self, sub):
+        super().__init__()
+        self.sub = sub
+        self.set_size_request(-1, 132)
+        self.t0 = time.monotonic() - self.SWEEP_EVERY + 0.6   # first sweep right away
+        self.connect("draw", self.on_draw)
+        self.connect("realize", lambda *_: GLib.timeout_add(33, self.tick))
+
+    def phase(self):
+        """0..1 while a sweep is running, else None."""
+        t = (time.monotonic() - self.t0) % self.SWEEP_EVERY
+        return t / self.SWEEP_LEN if t < self.SWEEP_LEN else None
+
+    def tick(self):
+        top = self.get_toplevel()
+        active = isinstance(top, Gtk.Window) and (top.is_active() or os.environ.get("NS_SHOT"))
+        if active:
+            self.queue_draw()
+        # fast while sweeping, slow (cursor blink only) otherwise
+        GLib.timeout_add(33 if active and self.phase() is not None else 250, self.tick)
+        return False
+
+    def text_path(self, cr, text, size, x, y):
+        lay = PangoCairo.create_layout(cr)
+        fd = Pango.FontDescription(f"{FONT} {size}")
+        lay.set_font_description(fd)
+        lay.set_text(text, -1)
+        cr.move_to(x, y)
+        PangoCairo.layout_path(cr, lay)
+        return lay.get_pixel_extents()[1]
+
+    def on_draw(self, _w, cr):
+        w = self.get_allocated_width()
+        cr.set_source_rgba(*rgb(VOID))
+        cr.paint()
+
+        # bayer dither grain, densest at the top, fading out
+        bay = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
+        cr.set_source_rgba(*rgb("#1e1e1e"))
+        for y in range(0, 130, 2):
+            lvl = 7 * (1 - y / 130)
+            for x in range(0, w, 2):
+                if bay[(y // 2) % 4][(x // 2) % 4] < lvl:
+                    cr.rectangle(x, y, 1, 1)
+        cr.fill()
+
+        x0, y0 = 26, 14
+        ext = self.text_path(cr, "N U L L S P A C E", 40, x0, y0)
+        path = cr.copy_path()
+        cr.new_path()
+
+        # body: barely lighter than black, hairline edge
+        cr.append_path(path)
+        cr.set_source_rgba(*rgb("#0c0c0c"))
+        cr.fill_preserve()
+        cr.set_line_width(1)
+        cr.set_source_rgba(*rgb("#161616"))
+        cr.stroke()
+
+        p = self.phase()
+        if p is not None:
+            # a soft purple band sliding left → right, faded in and out
+            fade = min(1.0, p * 4, (1 - p) * 4)
+            cx = x0 - 120 + (ext.width + 240) * p
+            band = 110
+            for lw, a in ((14, 0.05), (8, 0.09), (4, 0.16), (0, 0.85)):
+                g = cairo.LinearGradient(cx - band, 0, cx + band, 0)
+                omen = int((time.monotonic() - self.t0) // self.SWEEP_EVERY) % 12 == 11
+                r, gg, b, _ = rgb((OMEN if lw else OMEN_HI) if omen else (GLOW if lw else FLARE))
+                g.add_color_stop_rgba(0, r, gg, b, 0)
+                g.add_color_stop_rgba(0.5, r, gg, b, a * fade)
+                g.add_color_stop_rgba(1, r, gg, b, 0)
+                cr.append_path(path)
+                cr.set_source(g)
+                if lw:
+                    cr.set_line_width(lw)
+                    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                    cr.stroke()
+                else:
+                    cr.fill()
+
+        # prompt line + blinking purple block cursor
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(Pango.FontDescription(f"{FONT} 11"))
+        lay.set_text(self.sub, -1)
+        cr.move_to(x0 + 2, y0 + ext.height + 22)
+        cr.set_source_rgba(*rgb(MUTE))
+        PangoCairo.show_layout(cr, lay)
+        lw_, lh = lay.get_pixel_size()
+        if int(time.monotonic() * 1.6) % 2 == 0:
+            cr.rectangle(x0 + 2 + lw_ + 6, y0 + ext.height + 24, 8, lh - 4)
+            cr.set_source_rgba(*rgb(MUTE))
+            cr.fill()
+
+        # hairline under the header
+        cr.set_source_rgba(*rgb(ASH1))
+        cr.rectangle(0, 131, w, 1)
+        cr.fill()
+        return False
+
+
+def build_boot_page(win):
+    row = Gtk.Box(spacing=14, homogeneous=True)
+
+    grid = Gtk.Grid(column_spacing=16, row_spacing=4)
+    for i, (k, v) in enumerate(readout()):
+        grid.attach(label(k, "desc"), 0, i, 1, 1)
+        grid.attach(label(v, "val", select=True), 1, i, 1, 1)
+    left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    left.pack_start(tui_box("system", grid), False, False, 0)
+
+    acts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    term = ["foot", "-c", os.path.join(CONF, "foot.ini")]
+    for name, cmd in [("terminal", term),
+                      ("drop-down terminal", [os.path.expanduser("~/.local/bin/ns-drop")]),
+                      ("launcher", ["fuzzel", "--config", os.path.join(CONF, "fuzzel.ini")]),
+                      ("top  (btop / htop)", term + ["-e", shutil.which("btop") and "btop" or "htop"]),
+                      ("lock", [os.path.expanduser("~/.local/bin/ns-lock")])]:
+        b = Gtk.Button(label=f"> {name}")
+        b.get_child().set_xalign(0)
+        b.connect("clicked", lambda _b, c=cmd: (subprocess.Popen(c), win.destroy()))
+        acts.pack_start(b, False, False, 0)
+    left.pack_start(tui_box("run", acts), False, False, 0)
+    row.pack_start(left, True, True, 0)
+
+    ws = Gtk.Grid(column_spacing=10, row_spacing=3)
+    for i, (n, name, what) in enumerate(SPACES):
+        ws.attach(label(n, "ws-n"), 0, i, 1, 1)
+        ws.attach(label(name, "ws-name"), 1, i, 1, 1)
+        ws.attach(label(what, "desc"), 2, i, 1, 1)
+    right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    right.pack_start(tui_box("workspaces", ws), False, False, 0)
+    right.pack_start(tui_box("notes", label(
+        "Ink on black, grain instead of glow. The <b>focused</b> window gets a grey "
+        "edge, the live workspace a dithered block. Purple only surfaces when "
+        "something is <b>urgent</b> or <b>critical</b>. Hover the bar to read it. <b>mod+`</b> drops a terminal from the top "
+        "edge on any workspace.", "body", markup=True, wrap=True)), False, False, 0)
+    row.pack_start(right, True, True, 0)
+    return scrolled(row)
+
+
+def build_keys_page():
+    flow = Gtk.FlowBox()
+    flow.set_selection_mode(Gtk.SelectionMode.NONE)
+    flow.set_max_children_per_line(2)
+    flow.set_min_children_per_line(2)
+    flow.set_column_spacing(14)
+    flow.set_row_spacing(14)
+    flow.set_homogeneous(True)
+    for title, rows in KEYS:
+        g = Gtk.Grid(column_spacing=14, row_spacing=4)
+        for i, (k, d) in enumerate(rows):
+            g.attach(keycaps(k), 0, i, 1, 1)
+            g.attach(label(d, "desc"), 1, i, 1, 1)
+        flow.add(tui_box(title, g))
+    return scrolled(flow)
+
+
+def build_tools_page():
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    flow = Gtk.FlowBox()
+    flow.set_selection_mode(Gtk.SelectionMode.NONE)
+    flow.set_max_children_per_line(3)
+    flow.set_min_children_per_line(3)
+    flow.set_column_spacing(14)
+    flow.set_row_spacing(14)
+    flow.set_homogeneous(True)
+    missing = []
+    for title, tools in TOOLS:
+        g = Gtk.Grid(column_spacing=10, row_spacing=3)
+        for i, (binary, name) in enumerate(tools):
+            have = shutil.which(binary) is not None
+            if not have:
+                missing.append(name)
+            g.attach(label("■" if have else "·", "dot" if have else "miss"), 0, i, 1, 1)
+            g.attach(label(name, "have" if have else "miss"), 1, i, 1, 1)
+        flow.add(tui_box(title, g))
+    outer.pack_start(flow, False, False, 0)
+    outer.pack_start(label(
+        f"<b>■</b> on this machine   ·  missing ({len(missing)}). "
+        "The NULLSPACE setup script can install a toolkit; re-run it any time.",
+        "body", markup=True, wrap=True), False, False, 0)
+    return scrolled(outer)
+
+
+def build_config_page():
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    for path, what in FILES:
+        box.pack_start(label(f"$ {path}", "mono", select=True), False, False, 0)
+        d = label(f"  {what}", "desc")
+        d.set_margin_bottom(6)
+        box.pack_start(d, False, False, 0)
+    box.pack_start(label(
+        "Too dark to read? Raise <b>foreground</b> in foot.ini and the <b>color</b> values in "
+        "waybar/style.css a few steps (#a6a6a6 → #c8c8c8). Check sway edits with "
+        "<b>sway -C -c ~/.config/nullspace/sway/config</b>, then <b>Mod Shift C</b>. "
+        "Purple is reserved for urgent / critical things — if you see it, look.",
+        "body", markup=True, wrap=True), False, False, 8)
+    return scrolled(tui_box("make it yours", box))
+
+
+def main():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+
+    shot = os.environ.get("NS_SHOT")
+    win = Gtk.OffscreenWindow() if shot else Gtk.Window(title="nullspace")
+    win.get_style_context().add_class("ns")
+    win.set_default_size(960, 620)
+    win.connect("destroy", Gtk.main_quit)
+    win.connect("key-press-event",
+                lambda w, e: (w.destroy(), True)[1] if e.keyval == Gdk.KEY_Escape else False)
+
+    sub = f"{os.environ.get('USER', 'root')}@{socket.gethostname()} :: ~ $"
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    root.pack_start(Header(sub), False, False, 0)
+
+    stack = Gtk.Stack()
+    pages = [("boot", "01 BOOT", build_boot_page(win)),
+             ("keys", "02 KEYS", build_keys_page()),
+             ("tools", "03 TOOLS", build_tools_page()),
+             ("config", "04 CONFIG", build_config_page())]
+    tabs = Gtk.Box(spacing=4)
+    tabs.set_margin_start(18)
+    tabs.set_margin_top(4)
+    tabs.set_margin_bottom(6)
+    buttons = {}
+
+    def select(name):
+        stack.set_visible_child_name(name)
+        for n, title, _ in pages:
+            b, ctx = buttons[n], buttons[n].get_style_context()
+            if n == name:
+                b.set_label(f"┤{title}├")
+                ctx.add_class("tab-on")
+            else:
+                b.set_label(f" {title} ")
+                ctx.remove_class("tab-on")
+
+    for name, title, page in pages:
+        stack.add_named(page, name)
+        b = Gtk.Button(label=title)
+        b.connect("clicked", lambda _b, n=name: select(n))
+        buttons[name] = b
+        tabs.pack_start(b, False, False, 0)
+    root.pack_start(tabs, False, False, 0)
+    rule = Gtk.Box()
+    rule.get_style_context().add_class("rule-soft")
+    root.pack_start(rule, False, False, 0)
+    root.pack_start(stack, True, True, 0)
+
+    foot = Gtk.Box(spacing=8)
+    foot.get_style_context().add_class("rule")
+    for m in ("start", "end"):
+        getattr(foot, f"set_margin_{m}")(14)
+    foot.set_margin_bottom(10)
+
+    show = Gtk.Button()
+
+    def paint_show():
+        show.set_label(f"[{' ' if os.path.exists(OPT_OUT) else 'x'}] show on boot")
+
+    def toggle_show(*_):
+        os.makedirs(CONF, exist_ok=True)
+        if os.path.exists(OPT_OUT):
+            os.remove(OPT_OUT)
+        else:
+            open(OPT_OUT, "w").close()
+        paint_show()
+    show.connect("clicked", toggle_show)
+    paint_show()
+    foot.pack_start(show, False, False, 0)
+    foot.pack_start(label("mod+/ recall · esc exit", "plus", xalign=0.5), True, True, 0)
+
+    ok = Gtk.Button(label="[ ENTER ∅ ]")
+    ok.get_style_context().add_class("run")
+    ok.connect("clicked", lambda *_: win.destroy())
+    foot.pack_end(ok, False, False, 0)
+    cfg = Gtk.Button(label="[ edit config ]")
+    cfg.connect("clicked", lambda *_: subprocess.Popen(
+        ["foot", "-c", os.path.join(CONF, "foot.ini"), "-e",
+         os.environ.get("EDITOR") or (shutil.which("nvim") and "nvim") or "nano",
+         os.path.join(CONF, "sway/config")]))
+    foot.pack_end(cfg, False, False, 0)
+    root.pack_start(foot, False, False, 0)
+
+    win.add(root)
+    win.show_all()
+    select(os.environ.get("NS_PAGE", "boot"))
+    ok.grab_focus()
+    if shot:
+        win.set_size_request(960, 620)
+
+        def snap():
+            win.get_pixbuf().savev(shot, "png", [], [])
+            Gtk.main_quit()
+        GLib.timeout_add(int(os.environ.get("NS_SHOT_MS", "1200")), snap)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

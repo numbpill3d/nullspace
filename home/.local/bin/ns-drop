@@ -1,0 +1,4 @@
+#!/bin/bash
+# Mod+` : quake-style drop-down terminal (lives in the sway scratchpad).
+swaymsg -q '[app_id="ns-drop"] scratchpad show' 2>/dev/null && exit 0
+exec foot -c "$HOME/.config/nullspace/foot.ini" --app-id ns-drop

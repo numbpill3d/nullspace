@@ -1,0 +1,14 @@
+NULLSPACE // 1-BIT palette. Ink on black, dithered. No hue.
+  void     #000000   wallpaper base / backgrounds
+  panel    #070707   bar, panes
+  panel2   #101010   hover, focused title
+  line     #262626   frames, rules, unfocused borders
+  grain    #3a3a3a   dither pixels, quiet glyphs
+  dim      #5a5a5a   labels, secondary text
+  ink      #8c8c8c   focused border, mid tones
+  text     #a6a6a6   normal text
+  bright   #e6e6e6   headings, hot states (hot = brighter + denser dither)
+  ── the only colour ──
+  omen     #7b3fe4   ONLY: urgent windows/workspaces, critical battery, critical
+                     notifications, wrong password, ~1 in 12 welcome sweeps.
+  dither tiles: ~/.config/nullspace/dither/d12 d25 d50 d25w (.png, 4x4 bayer)

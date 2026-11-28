@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=NULLSPACE
+Comment=sway — black on black
+Exec=/home/scorn/.local/bin/nullspace-session
+Type=Application
+DesktopNames=sway

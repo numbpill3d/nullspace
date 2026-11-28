@@ -1,0 +1,18 @@
+#!/bin/sh
+# Login-screen entry "NULLSPACE" runs this. Sets the session env, then sway.
+export XDG_CURRENT_DESKTOP=sway:wlroots
+export XDG_SESSION_DESKTOP=sway
+export XDG_SESSION_TYPE=wayland
+export GTK_THEME=Adwaita:dark
+export QT_QPA_PLATFORM="wayland;xcb"
+export MOZ_ENABLE_WAYLAND=1
+export _JAVA_AWT_WM_NONREPARENTING=1
+export SDL_VIDEODRIVER=wayland,x11
+# SwayFX? turn on the purple glow; plain sway gets an empty include.
+fx="$HOME/.config/nullspace/sway"
+if sway --version 2>/dev/null | grep -qi swayfx; then
+  ln -sf fx-swayfx.conf "$fx/fx.conf"
+else
+  ln -sf fx-none.conf "$fx/fx.conf"
+fi
+exec sway -c "$HOME/.config/nullspace/sway/config" "$@"

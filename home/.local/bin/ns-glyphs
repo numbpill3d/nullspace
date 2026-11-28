@@ -1,0 +1,1007 @@
+#!/usr/bin/env python3
+"""NULLSPACE // 1-BIT — desktop glyph panes.
+
+Small live ASCII windows pinned to the desktop (layer-shell, below your
+windows). Every pane is driven by real system data:
+
+  clock    block-digit clock, day / week / year progress
+  cores    per-core history + total load waterfall
+  torus    spinning ASCII donut — spin speed = CPU load
+  radar    sweep radar, blips = your live TCP connections
+  life     Game of Life, network packets seed new cells
+  memmap   memory as a defrag map (used / cache / free)
+  procs    top processes, animated bars
+  journal  systemd journal, typed out as it arrives
+
+  ns-glyphs              run (one instance; a second call exits)
+  ns-glyphs toggle       hide / show all panes        (Mod+D)
+  ns-glyphs restart      kill and relaunch            (Mod+Shift+D)
+  NS_GLYPHS="clock,radar"  only run these panes
+Panes pause themselves when tiled windows cover the workspace.
+"""
+import colorsys
+import glob
+import json
+import math
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+PIDFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "ns-glyphs.pid")
+
+
+def running_pid():
+    try:
+        pid = int(open(PIDFILE).read())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+if len(sys.argv) > 1:
+    pid = running_pid()
+    if sys.argv[1] == "toggle":
+        if pid:
+            os.kill(pid, signal.SIGUSR1)
+        else:
+            subprocess.Popen([sys.argv[0]], start_new_session=True)
+        sys.exit(0)
+    if sys.argv[1] == "restart":
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.4)
+        subprocess.Popen([sys.argv[0]], start_new_session=True)
+        sys.exit(0)
+    sys.exit(__doc__)
+
+if running_pid():
+    sys.exit(0)
+with open(PIDFILE, "w") as f:
+    f.write(str(os.getpid()))
+try:
+    os.nice(10)          # FAST: decor yields to real apps
+except OSError:
+    pass
+
+import numpy as np  # noqa: E402
+import gi  # noqa: E402
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import GLib, Gtk, Gdk, GtkLayerShell, Pango, PangoCairo  # noqa: E402
+
+GLib.set_prgname("ns-glyphs")
+
+# ── palette (~/.config/nullspace/PALETTE) ────────────────────────────────
+# 1-BIT: neutral grays only. OMEN (purple) appears for critical things, nothing else.
+VOID, PANEL, PANEL2, LINE = "#000000", "#070707", "#101010", "#262626"
+DIM, TXT, BR = "#5a5a5a", "#a6a6a6", "#e6e6e6"
+V, EMB, CY, MG, AM, LI = "#d0d0d0", "#303030", "#8c8c8c", "#f5f5f5", "#c0c0c0", "#dcdcdc"
+OMEN = "#7b3fe4"
+FONT = "JetBrainsMono Nerd Font Mono"
+
+
+def rgb(h, a=1.0):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)) + (a,)
+
+
+def mix(a, b, t):
+    a, b = rgb(a), rgb(b)
+    t = max(0.0, min(1.0, t))
+    return "#%02x%02x%02x" % tuple(int((a[i] + (b[i] - a[i]) * t) * 255) for i in range(3))
+
+
+def heat(p):
+    return DIM if p < 40 else TXT if p < 75 else BR
+
+
+def ramp(t):
+    """black → ink, quantised to 5 steps like a dither ramp."""
+    t = round(max(0.0, min(1.0, t)) * 4) / 4
+    return mix(LINE, BR, t)
+
+
+def _dither():
+    """4x4 bayer grain: sparse grey pixels on transparent, tiled nearest."""
+    import cairo
+    b = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
+    cr = cairo.Context(surf)
+    cr.set_source_rgba(*rgb("#1c1c1c"))
+    for y in range(4):
+        for x in range(4):
+            if b[y][x] < 3:                       # ~19% coverage
+                cr.rectangle(x, y, 1, 1)
+    cr.fill()
+    pat = cairo.SurfacePattern(surf)
+    pat.set_extend(cairo.EXTEND_REPEAT)
+    pat.set_filter(cairo.FILTER_NEAREST)
+    return pat
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+DITHER = _dither()
+PROF = {} if os.environ.get("NS_GLYPHS_PROF") else None   # per-pane render ms → stderr
+
+
+# ── shared data sampler (one thread, everybody reads) ────────────────────
+class Data:
+    def __init__(self):
+        self.ncpu = os.cpu_count() or 1
+        self.cpu = 0.0
+        self.cores = [0.0] * self.ncpu
+        self.cpu_hist = deque([0.0] * 120, maxlen=120)
+        self.core_hist = [deque([0.0] * 40, maxlen=40) for _ in range(self.ncpu)]
+        self.mem = {}
+        self.procs = []
+        self.conns = []
+        self.packets = 0
+        self.rx = self.tx = 0.0
+        self.journal = deque(maxlen=40)
+        self.journal_seq = 0
+        self._prev_cpu = None
+        self._prev_proc = {}
+        self._prev_net = None
+        threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._journal, daemon=True).start()
+
+    def _cpu(self):
+        rows = {}
+        for line in open("/proc/stat"):
+            if line.startswith("cpu"):
+                p = line.split()
+                v = list(map(int, p[1:]))
+                rows[p[0]] = (sum(v), v[3] + v[4])
+        if self._prev_cpu:
+            def pct(k):
+                dt = rows[k][0] - self._prev_cpu[k][0]
+                return 100 * (1 - (rows[k][1] - self._prev_cpu[k][1]) / dt) if dt else 0
+            self.cpu = pct("cpu")
+            self.cpu_hist.append(self.cpu)
+            for i in range(self.ncpu):
+                k = f"cpu{i}"
+                if k in rows:
+                    self.cores[i] = pct(k)
+                    self.core_hist[i].append(self.cores[i])
+            total = (rows["cpu"][0] - self._prev_cpu["cpu"][0]) or 1
+        else:
+            total = 1
+        self._prev_cpu = rows
+        cur, procs = {}, []
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                s = open(f"/proc/{d}/stat").read()
+                name = s[s.index("(") + 1:s.rindex(")")]
+                r = s[s.rindex(")") + 2:].split()
+                t, rss = int(r[11]) + int(r[12]), int(r[21]) * 4096
+                cur[d] = t
+                if d in self._prev_proc:
+                    procs.append([(t - self._prev_proc[d]) / total * 100 * self.ncpu, rss, name, int(d)])
+            except (OSError, ValueError, IndexError):
+                pass
+        self._prev_proc = cur
+        procs.sort(key=lambda p: (-p[0], -p[1]))
+        self.procs = procs[:12]
+
+    def _mem(self):
+        m = {}
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":")
+            m[k] = int(v.split()[0]) * 1024
+        self.mem = m
+
+    def _net(self):
+        conns = []
+        for fn, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+            try:
+                for line in list(open(fn))[1:]:
+                    p = line.split()
+                    if p[3] != "01":
+                        continue
+                    ip, port = p[2].split(":")
+                    if v6:
+                        if ip.startswith("0000000000000000FFFF0000"):
+                            ip = ip[-8:]
+                        else:
+                            conns.append((ip[-8:], int(port, 16), True))
+                            continue
+                    b = bytes.fromhex(ip)[::-1]
+                    conns.append((".".join(map(str, b)), int(port, 16), False))
+            except OSError:
+                pass
+        self.conns = [c for c in conns if not c[0].startswith("127.")]
+        rx = tx = pk = 0
+        for line in list(open("/proc/net/dev"))[2:]:
+            name, rest = line.split(":", 1)
+            if name.strip() == "lo":
+                continue
+            p = rest.split()
+            rx += int(p[0]); tx += int(p[8]); pk += int(p[1]) + int(p[9])
+        now = time.time()
+        if self._prev_net:
+            dt = now - self._prev_net[3] or 1
+            self.rx = (rx - self._prev_net[0]) / dt
+            self.tx = (tx - self._prev_net[1]) / dt
+            self.packets += max(0, pk - self._prev_net[2])
+        self._prev_net = (rx, tx, pk, now)
+
+    def _loop(self):
+        while True:
+            try:
+                self._cpu(); self._mem(); self._net()
+            except Exception as e:  # never die on a weird /proc read
+                print("sampler:", e, file=sys.stderr)
+            time.sleep(1.0)
+
+    def _journal(self):
+        try:
+            p = subprocess.Popen(["journalctl", "-f", "-n", "14", "-o", "json", "-q"],
+                                 stdout=subprocess.PIPE, text=True, bufsize=1)
+        except OSError:
+            return
+        for line in p.stdout:
+            try:
+                j = json.loads(line)
+                msg = j.get("MESSAGE", "")
+                if isinstance(msg, list):
+                    msg = bytes(msg).decode(errors="replace")
+                ts = int(j.get("__REALTIME_TIMESTAMP", "0")) / 1e6
+                self.journal.append((time.strftime("%H:%M:%S", time.localtime(ts)),
+                                     int(j.get("PRIORITY", 6)),
+                                     j.get("SYSLOG_IDENTIFIER") or j.get("_COMM", "?"),
+                                     " ".join(str(msg).split()), time.time()))
+                self.journal_seq += 1
+            except (ValueError, TypeError):
+                pass
+
+
+DATA = None
+
+# ── sway: pause when the focused workspace is covered by tiled windows ───
+COVERED = False
+
+
+def watch_sway():
+    global COVERED
+    if not os.environ.get("SWAYSOCK"):
+        return
+
+    def check():
+        global COVERED
+        try:
+            tree = json.loads(subprocess.run(["swaymsg", "-t", "get_tree", "-r"],
+                                             capture_output=True, text=True, timeout=2).stdout)
+        except Exception:
+            return
+        covered = False
+        for out in tree.get("nodes", []):
+            for ws in out.get("nodes", []):
+                if ws.get("type") != "workspace":
+                    continue
+                if _has_focus(ws) and ws.get("nodes"):
+                    covered = True
+        COVERED = covered
+
+    def _loop():
+        check()
+        try:
+            p = subprocess.Popen(["swaymsg", "-t", "subscribe", "-m", '["workspace","window"]'],
+                                 stdout=subprocess.PIPE, text=True)
+            for _ in p.stdout:
+                check()
+        except OSError:
+            pass
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+def _has_focus(n):
+    if n.get("focused"):
+        return True
+    return any(_has_focus(c) for c in n.get("nodes", []) + n.get("floating_nodes", []))
+
+
+# ── pane base ────────────────────────────────────────────────────────────
+class Pane(Gtk.Window):
+    title = "PANE"
+    fps = 8
+    font_size = 7.5
+
+    def __init__(self, x, y, w, h, anchor="tl"):
+        super().__init__()
+        self.W, self.H = w, h
+        self.t0 = time.time()
+        self.frame = 0
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BOTTOM)
+        GtkLayerShell.set_namespace(self, "ns-glyphs")
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_exclusive_zone(self, 0)
+        E = GtkLayerShell.Edge
+        if "t" in anchor:
+            GtkLayerShell.set_anchor(self, E.TOP, True); GtkLayerShell.set_margin(self, E.TOP, y)
+        if "b" in anchor:
+            GtkLayerShell.set_anchor(self, E.BOTTOM, True); GtkLayerShell.set_margin(self, E.BOTTOM, y)
+        if "l" in anchor:
+            GtkLayerShell.set_anchor(self, E.LEFT, True); GtkLayerShell.set_margin(self, E.LEFT, x)
+        if "r" in anchor:
+            GtkLayerShell.set_anchor(self, E.RIGHT, True); GtkLayerShell.set_margin(self, E.RIGHT, x)
+        self.set_size_request(w, h)
+        self.set_app_paintable(True)
+        vis = self.get_screen().get_rgba_visual()
+        if vis:
+            self.set_visual(vis)
+        da = Gtk.DrawingArea()
+        da.connect("draw", self._draw)
+        self.add(da)
+        self.da = da
+        self.fd = Pango.FontDescription(f"{FONT} {self.font_size}")
+        self.cw = self.ch = None
+        self._bg = self._scan = None
+        self.status = ""
+        self.show_all()
+
+    # metrics: one char cell; rows packed tight so block glyphs touch
+    def _metrics(self, cr):
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(self.fd)
+        lay.set_text("█" * 10, -1)
+        ink, log = lay.get_pixel_extents()
+        self.cw = log.width / 10
+        self.ch = max(ink.height, 8)
+        self.base = -ink.y
+        self.cols = int((self.W - 16) // self.cw)
+        self.rows = int((self.H - 30) // self.ch)
+
+    def text(self, cr, x, y, markup, font=None):
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(font or self.fd)
+        lay.set_markup('<span font_features="liga=0,calt=0">' + markup + '</span>', -1)
+        cr.move_to(x, y)
+        PangoCairo.show_layout(cr, lay)
+        return lay
+
+    def grid(self, cr, rows, x0=8, y0=24):
+        """rows: list of markup strings, drawn on a tight cell grid."""
+        for i, m in enumerate(rows):
+            self.text(cr, x0, y0 + i * self.ch - self.base, m)
+
+    def _draw(self, w, cr):
+        if self.cw is None:
+            self._metrics(cr)
+        W, H = self.W, self.H
+        if self._bg is None:
+            self._bake(cr)
+        cr.set_operator(1)  # SOURCE: cached backdrop replaces the frame
+        cr.set_source_surface(self._bg, 0, 0)
+        cr.paint()
+        cr.set_operator(2)  # OVER
+        # sweep line under header
+        sw = (time.time() * 0.35 + hash(self.title) % 7 / 7) % 1.6 - 0.3
+        g_x = sw * W
+        import cairo
+        g = cairo.LinearGradient(g_x - 90, 0, g_x, 0)
+        g.add_color_stop_rgba(0, *rgb(TXT, 0.0))
+        g.add_color_stop_rgba(1, *rgb(TXT, 0.5))
+        cr.set_source(g)
+        cr.rectangle(g_x - 90, 18, 93, 1); cr.fill()
+        # title
+        blink = "▮" if int(time.time() * 2) % 2 else " "
+        self.text(cr, 8, 2, f'<span color="{DIM}" weight="bold">▓▒░ </span>'
+                            f'<span color="{BR}" weight="bold">{self.title}</span>'
+                            f'<span color="{DIM}"> {blink}</span>')
+        if self.status:
+            lay = PangoCairo.create_layout(cr)
+            lay.set_font_description(self.fd)
+            lay.set_markup(self.status, -1)
+            tw = lay.get_pixel_size()[0]
+            cr.move_to(W - tw - 9, 2)
+            PangoCairo.show_layout(cr, lay)
+        cr.save()
+        cr.rectangle(1, 19, W - 2, H - 20)
+        cr.clip()
+        t_r = time.perf_counter()
+        try:
+            self.render(cr)
+        except Exception as e:
+            self.text(cr, 8, 24, f'<span color="{OMEN}">{esc(repr(e))[:60]}</span>')
+        cr.restore()
+        cr.set_source_surface(self._scan, 0, 0)   # cached scanlines
+        cr.paint()
+        if PROF is not None:
+            PROF.setdefault(self.title, []).append(time.perf_counter() - t_r)
+        return True
+
+    def _bake(self, cr):
+        """FAST: draw the static chrome once per pane instead of every frame."""
+        import cairo
+        W, H = self.W, self.H
+        tgt = cr.get_target()
+        self._bg = tgt.create_similar(cairo.CONTENT_COLOR_ALPHA, W, H)
+        b = cairo.Context(self._bg)
+        b.set_source_rgba(*rgb(VOID, 0.90))
+        b.paint()
+        b.set_source(DITHER)                     # 1-bit bayer grain
+        b.paint()
+        b.set_source_rgba(*rgb(PANEL2, 0.9))     # header strip
+        b.rectangle(0, 0, W, 18); b.fill()
+        b.set_line_width(1)
+        b.set_source_rgba(*rgb(LINE))
+        b.rectangle(0.5, 0.5, W - 1, H - 1); b.stroke()
+        b.set_source_rgba(*rgb(DIM))             # corner brackets
+        L = 7
+        for x, y, w, h in ((0, 0, L, 2), (0, 0, 2, L), (W - L, 0, L, 2), (W - 2, 0, 2, L),
+                           (0, H - 2, L, 2), (0, H - L, 2, L), (W - L, H - 2, L, 2), (W - 2, H - L, 2, L)):
+            b.rectangle(x, y, w, h)
+        b.fill()
+        self._scan = tgt.create_similar(cairo.CONTENT_COLOR_ALPHA, W, H)
+        s = cairo.Context(self._scan)
+        s.set_source_rgba(0, 0, 0, 0.16)
+        for yy in range(20, H, 3):
+            s.rectangle(1, yy, W - 2, 1)
+        s.fill()
+
+    def tick(self):
+        self.frame += 1
+        self.step()
+        self.da.queue_draw()
+
+    def step(self):
+        pass
+
+    def render(self, cr):
+        pass
+
+
+def span(col, s, bold=False):
+    return f'<span color="{col}"{" weight=\"bold\"" if bold else ""}>{s}</span>'
+
+
+def runs(cells):
+    """[(char, color)] -> markup, merging runs of the same colour."""
+    out, cur, buf = [], None, []
+    for ch, col in cells:
+        if col != cur:
+            if buf:
+                out.append(span(cur, esc("".join(buf))) if cur else esc("".join(buf)))
+            cur, buf = col, []
+        buf.append(ch)
+    if buf:
+        out.append(span(cur, esc("".join(buf))) if cur else esc("".join(buf)))
+    return "".join(out)
+
+
+# ── clock ────────────────────────────────────────────────────────────────
+DIGITS = {
+    "0": ["███", "█ █", "█ █", "█ █", "███"], "1": [" █ ", "██ ", " █ ", " █ ", "███"],
+    "2": ["███", "  █", "███", "█  ", "███"], "3": ["███", "  █", " ██", "  █", "███"],
+    "4": ["█ █", "█ █", "███", "  █", "  █"], "5": ["███", "█  ", "███", "  █", "███"],
+    "6": ["███", "█  ", "███", "█ █", "███"], "7": ["███", "  █", " █ ", " █ ", " █ "],
+    "8": ["███", "█ █", "███", "█ █", "███"], "9": ["███", "█ █", "███", "  █", "███"],
+    ":": [" ", "▪", " ", "▪", " "], " ": [" ", " ", " ", " ", " "],
+}
+
+
+class Clock(Pane):
+    title = "CHRONO"
+    fps = 4
+    font_size = 8
+
+    def render(self, cr):
+        t = time.localtime()
+        s = time.strftime("%H:%M", t)
+        sec = t.tm_sec
+        colon_on = sec % 2 == 0
+        rows = ["" for _ in range(5)]
+        for i, ch in enumerate(s):
+            g = DIGITS[ch if ch != ":" or colon_on else " "]
+            for r in range(5):
+                line = g[r].replace("█", "██").replace(" ", "  ") if ch != ":" else (g[r] * 2 if g[r] != " " else "  ")
+                col = mix(V, CY, r / 4)
+                rows[r] += span(col, line) + "  "
+        big = Pango.FontDescription(f"{FONT} 7")
+        lay_y = 26
+        for r, m in enumerate(rows):
+            self.text(cr, 10, lay_y + r * (self.ch - 1) - self.base, m, big)
+        # seconds ring as a dotted strip on the right
+        x0 = self.W - 70
+        secs = "".join(span(CY if i * 5 <= sec else LINE, "▮") for i in range(12))
+        self.text(cr, x0, 28, secs)
+        self.text(cr, x0, 28 + self.ch + 2, span(BR, f"{sec:02d}", True) + span(DIM, " sec"))
+        self.text(cr, x0, 28 + 2 * self.ch + 4, span(DIM, time.strftime("%Z", t)))
+        y = lay_y + 5 * (self.ch - 1) + 6
+        day = (t.tm_hour * 3600 + t.tm_min * 60 + sec) / 86400
+        week = (t.tm_wday + day) / 7
+        year = (t.tm_yday - 1 + day) / (366 if t.tm_year % 4 == 0 else 365)
+        self.text(cr, 10, y, span(TXT, time.strftime("%a %d %b %Y", t).upper(), True)
+                  + span(DIM, time.strftime("  ·  wk %V  ·  day %j", t)))
+        y += self.ch + 4
+        for lab, p, col in (("day ", day, V), ("week", week, CY), ("year", year, MG)):
+            n = int(p * 30)
+            self.text(cr, 10, y, span(DIM, lab + " ") + span(col, "━" * n) + span(BR, "╸")
+                      + span(LINE, "─" * (30 - n)) + span(TXT, f" {p * 100:4.1f}%"))
+            y += self.ch + 1
+
+
+# ── cores ────────────────────────────────────────────────────────────────
+class Cores(Pane):
+    title = "CORES"
+    fps = 2
+    BLK = " ▁▂▃▄▅▆▇█"
+
+    def render(self, cr):
+        D = DATA
+        self.status = span(heat(D.cpu), f"{D.cpu:3.0f}%", True)
+        w = self.cols - 12
+        rows = []
+        for i, h in enumerate(D.core_hist):
+            hist = list(h)[-w:]
+            cells = [(self.BLK[max(1, min(8, int(v / 100 * 8 + 0.5)))], heat(v)) for v in hist]
+            rows.append(span(DIM, f"c{i} ") + runs(cells) + span(heat(D.cores[i]), f" {D.cores[i]:3.0f}%"))
+        rows.append(span(LINE, "─" * (self.cols)))
+        # 5-row total waterfall
+        H = max(3, self.rows - len(rows) - 1)
+        hist = list(D.cpu_hist)[-self.cols:]
+        for r in range(H, 0, -1):
+            cells = []
+            for v in hist:
+                lvl = v / 100 * H * 8
+                cell = lvl - (r - 1) * 8
+                ch = self.BLK[max(0, min(8, int(cell)))] if cell > 0 else " "
+                cells.append((ch, ramp(r / H * 0.9 + 0.1)))
+            rows.append(runs(cells))
+        la = open("/proc/loadavg").read().split()
+        rows.append(span(DIM, "load ") + span(TXT, " ".join(la[:3])) + span(DIM, "  tasks ") + span(TXT, la[3]))
+        self.grid(cr, rows)
+
+
+# ── torus ────────────────────────────────────────────────────────────────
+class Torus(Pane):
+    title = "TORUS::LOAD"
+    fps = 8
+    SH = ".,-~:;=!*#$@"
+
+    def __init__(self, *a, **k):
+        self.A = self.B = 0.0
+        th = np.arange(0, 2 * np.pi, 0.14)
+        ph = np.arange(0, 2 * np.pi, 0.05)
+        self.TH, self.PH = np.meshgrid(th, ph)
+        self.ct, self.st = np.cos(self.TH), np.sin(self.TH)
+        self.cp, self.sp = np.cos(self.PH), np.sin(self.PH)
+        super().__init__(*a, **k)
+
+    def step(self):
+        spd = 0.02 + DATA.cpu / 100 * 0.16
+        self.A += spd
+        self.B += spd * 0.55
+
+    def render(self, cr):
+        cols, rows = self.cols, self.rows - 1
+        A, B = self.A, self.B
+        sA, cA, sB, cB = math.sin(A), math.cos(A), math.sin(B), math.cos(B)
+        ct, st, cp, sp = self.ct, self.st, self.cp, self.sp
+        h = ct + 2
+        D = 1 / (sp * h * sA + st * cA + 5)
+        t = sp * h * cA - st * sA
+        K = min(cols / 2.4, rows * 1.05)
+        x = (cols / 2 + K * 0.75 * D * (cp * h * cB - t * sB) * 2).astype(int)
+        y = (rows / 2 + K * 0.75 * D * (cp * h * sB + t * cB)).astype(int)
+        N = 8 * ((st * sA - sp * ct * cA) * cB - sp * ct * sA - st * cA - cp * ct * sB)
+        m = (x >= 0) & (x < cols) & (y >= 0) & (y < rows)
+        x, y, D, N = x[m], y[m], D[m], N[m]
+        zbuf = np.zeros((rows, cols))
+        lum = np.full((rows, cols), -1.0)
+        order = np.argsort(D)
+        x, y, D, N = x[order], y[order], D[order], N[order]
+        zbuf[y, x] = D
+        lum[y, x] = N
+        out = []
+        hue_shift = DATA.cpu / 100
+        for r in range(rows):
+            cells = []
+            for cidx in range(cols):
+                L = lum[r, cidx]
+                if L < -0.5 and zbuf[r, cidx] == 0:
+                    cells.append((" ", None))
+                    continue
+                i = max(0, min(len(self.SH) - 1, int(L)))
+                tt = i / (len(self.SH) - 1)
+                col = ramp(tt * (0.8 + hue_shift * 0.4)) if hue_shift < 0.75 else ramp(tt)
+                cells.append((self.SH[i], col))
+            out.append(runs(cells))
+        out.append(span(DIM, "spin ∝ cpu  ") + span(heat(DATA.cpu), f"{DATA.cpu:3.0f}%")
+                   + span(DIM, f"  ω {0.02 + DATA.cpu / 100 * 0.16:.2f}"))
+        self.status = span(DIM, f"f{self.frame % 10000:04d}")
+        self.grid(cr, out)
+
+
+# ── radar ────────────────────────────────────────────────────────────────
+class Radar(Pane):
+    title = "RADAR::TCP"
+    fps = 8
+
+    def __init__(self, *a, **k):
+        self.ang = 0.0
+        super().__init__(*a, **k)
+
+    def step(self):
+        self.ang = (self.ang + 0.07) % (2 * math.pi)
+
+    def render(self, cr):
+        D = DATA
+        conns = D.conns
+        self.status = span(CY, f"{len(conns)}", True) + span(DIM, " links")
+        H = self.H - 24
+        r = H / 2 - 8
+        cx, cy = 12 + r, 22 + H / 2
+        if getattr(self, "_dial", None) is None:     # FAST: static dial baked once
+            import cairo
+            self._dial = cr.get_target().create_similar(cairo.CONTENT_COLOR_ALPHA, self.W, self.H)
+            self._dial_draw(cairo.Context(self._dial), cx, cy, r)
+        cr.set_source_surface(self._dial, 0, 0)
+        cr.paint()
+        self._sweep_blips(cr, D, conns, cx, cy, r)
+
+    def _dial_draw(self, cr, cx, cy, r):
+        cr.set_line_width(1)
+        # rings + ticks
+        for k, rr in enumerate((r, r * 0.66, r * 0.33)):
+            cr.set_source_rgba(*rgb(LINE if k else V, 1 if k else 0.6))
+            cr.set_dash([] if k == 0 else [2, 3])
+            cr.arc(cx, cy, rr, 0, 2 * math.pi); cr.stroke()
+        cr.set_dash([])
+        for d in range(0, 360, 15):
+            a = math.radians(d)
+            l = 6 if d % 90 == 0 else 3
+            cr.set_source_rgba(*rgb(V if d % 90 == 0 else LINE))
+            cr.move_to(cx + math.cos(a) * r, cy + math.sin(a) * r)
+            cr.line_to(cx + math.cos(a) * (r - l), cy + math.sin(a) * (r - l)); cr.stroke()
+        cr.set_source_rgba(*rgb(LINE))
+        cr.move_to(cx - r, cy); cr.line_to(cx + r, cy); cr.stroke()
+        cr.move_to(cx, cy - r); cr.line_to(cx, cy + r); cr.stroke()
+
+    def _sweep_blips(self, cr, D, conns, cx, cy, r):
+        # sweep wedge (fading trail) — 16 stepped slices, same 1.2 rad length
+        steps = 16
+        for i in range(steps):
+            a1 = self.ang - i * 0.075
+            cr.set_source_rgba(*rgb(V, 0.32 * (1 - i / steps) ** 2))
+            cr.move_to(cx, cy)
+            cr.arc(cx, cy, r, a1 - 0.077, a1)
+            cr.close_path(); cr.fill()
+        cr.set_source_rgba(*rgb(CY, 0.95)); cr.set_line_width(1.5)
+        cr.move_to(cx, cy); cr.line_to(cx + math.cos(self.ang) * r, cy + math.sin(self.ang) * r); cr.stroke()
+        # blips (one per peer ip, not per socket)
+        seen = {}
+        for c in conns:
+            seen.setdefault(c[0], c)
+        for ip, port, v6 in seen.values():
+            h = int.from_bytes(ip.encode(), "little") * 2654435761 & 0xffffffff
+            a = (h % 3600) / 3600 * 2 * math.pi
+            rr = r * (0.22 + ((h >> 12) % 1000) / 1000 * 0.72)
+            bx, by = cx + math.cos(a) * rr, cy + math.sin(a) * rr
+            since = (self.ang - a) % (2 * math.pi)
+            f = max(0.15, 1 - since / (2 * math.pi))
+            col = CY if port == 443 else MG if port not in (80, 443, 22, 53) and port < 1024 else V
+            cr.set_source_rgba(*rgb(col, 0.2 * f)); cr.arc(bx, by, 5, 0, 2 * math.pi); cr.fill()
+            cr.set_source_rgba(*rgb(BR if f > 0.85 else col, f))
+            cr.rectangle(bx - 1.5, by - 1.5, 3, 3); cr.fill()
+            if f > 0.7:
+                self.text(cr, bx + 4, by - 6, span(mix(DIM, BR, f), ip.split(".")[-1] if not v6 else "v6"),
+                          Pango.FontDescription(f"{FONT} 6"))
+        self.text(cr, cx - 3.5, cy - 8, span(BR, "✛"))
+        deg = (math.degrees(self.ang) + 90) % 360
+        self.text(cr, 10, self.H - 16, span(CY, f"{deg:05.1f}°"))
+        # readout column
+        x0 = cx + r + 14
+        ports = {}
+        for ip, port, _ in conns:
+            ports[port] = ports.get(port, 0) + 1
+        side = [span(DIM, "peers")]
+        rows_avail = int((self.H - 30) / (self.ch + 1)) - 6
+        for ip, port, v6 in sorted(conns, key=lambda c: c[1])[:rows_avail]:
+            lab = (ip if not v6 else "v6:" + ip[-6:])[-15:]
+            side.append(span(CY if port == 443 else V if port < 1024 else TXT, esc(lab)) + span(DIM, f":{port}"))
+        if not conns:
+            side.append(span(LINE, "— silence —"))
+        side += ["", span(DIM, "↓ ") + span(CY, human(D.rx) + "/s"),
+                 span(DIM, "↑ ") + span(V, human(D.tx) + "/s"),
+                 span(DIM, "pkts ") + span(TXT, f"{D.packets}")]
+        for i, m in enumerate(side):
+            self.text(cr, x0, 24 + i * (self.ch + 1) - self.base, m)
+
+
+def human(n):
+    for u in ("B", "K", "M", "G"):
+        if n < 1024:
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+    return f"{n:.1f}T"
+
+
+# ── life ─────────────────────────────────────────────────────────────────
+class Life(Pane):
+    title = "LIFE::PACKETS"
+    fps = 6
+
+    def __init__(self, *a, **k):
+        self.g = None
+        self.age = None
+        self.gen = 0
+        self.last_pk = 0
+        self.hist = deque(maxlen=12)
+        super().__init__(*a, **k)
+
+    def seed(self, n):
+        if self.g is None:
+            return
+        h, w = self.g.shape
+        for _ in range(n):
+            y, x = random.randrange(h - 3), random.randrange(w - 3)
+            pat = random.choice([[(0, 1), (1, 2), (2, 0), (2, 1), (2, 2)],          # glider
+                                 [(0, 1), (0, 2), (1, 0), (1, 1), (2, 1)],          # r-pentomino
+                                 [(0, 0), (0, 1), (0, 2)]])                          # blinker
+            for dy, dx in pat:
+                self.g[y + dy, x + dx] = 1
+
+    def step(self):
+        if self.cw is None:
+            return
+        if self.g is None:
+            h, w = (self.rows - 1) * 2, self.cols
+            self.g = (np.random.random((h, w)) < 0.22).astype(np.uint8)
+            self.age = np.zeros((h, w), np.int32)
+        g = self.g
+        n = sum(np.roll(np.roll(g, dy, 0), dx, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                if (dy, dx) != (0, 0))
+        new = ((n == 3) | ((g == 1) & (n == 2))).astype(np.uint8)
+        self.age = np.where(new == 1, self.age + 1, 0)
+        self.g = new
+        self.gen += 1
+        pk = DATA.packets
+        burst = pk - self.last_pk
+        self.last_pk = pk
+        if burst > 0:
+            self.seed(min(6, int(math.log2(burst + 1))))
+        pop = int(self.g.sum())
+        self.hist.append(pop)
+        if pop < 12 or (len(self.hist) == 12 and max(self.hist) - min(self.hist) < 2 and self.gen % 40 == 0):
+            self.seed(25)
+
+    def render(self, cr):
+        if self.g is None:
+            return
+        g, a = self.g, self.age
+        rows = []
+        for r in range(0, g.shape[0], 2):
+            cells = []
+            for x in range(g.shape[1]):
+                t, b = g[r, x], g[r + 1, x] if r + 1 < g.shape[0] else 0
+                ch = "█" if t and b else "▀" if t else "▄" if b else " "
+                ag = max(a[r, x], a[r + 1, x] if r + 1 < g.shape[0] else 0)
+                col = None if ch == " " else (BR if ag <= 1 else CY if ag < 4 else V if ag < 12 else EMB)
+                cells.append((ch, col))
+            rows.append(runs(cells))
+        rows.append(span(DIM, "gen ") + span(TXT, f"{self.gen}") + span(DIM, "  pop ") + span(CY, f"{int(g.sum())}")
+                    + span(DIM, "  net seeds gliders"))
+        self.status = span(V, "●" if self.frame % 2 else "○")
+        self.grid(cr, rows)
+
+
+# ── memmap ───────────────────────────────────────────────────────────────
+class MemMap(Pane):
+    title = "MEMMAP"
+    fps = 3
+
+    def __init__(self, *a, **k):
+        self.order = None
+        self.state = None
+        self.scan = 0
+        super().__init__(*a, **k)
+
+    def render(self, cr):
+        m = DATA.mem
+        if not m:
+            return
+        cols, rows = self.cols, self.rows - 2
+        n = cols * rows
+        if self.order is None or len(self.order) != n:
+            rnd = random.Random(7)
+            cuts, i = [], 0
+            while i < n:
+                k = rnd.randint(3, 9)
+                cuts.append(list(range(i, min(n, i + k))))
+                i += k
+            rnd.shuffle(cuts)
+            self.order = [j for c in cuts for j in c]
+            self.state = [" "] * n
+        tot = m["MemTotal"]
+        used = tot - m["MemAvailable"]
+        cache = m.get("Cached", 0) + m.get("Buffers", 0)
+        cache = min(cache, tot - used)
+        nu, nc = int(used / tot * n), int(cache / tot * n)
+        target = [" "] * n
+        for k, idx in enumerate(self.order):
+            target[idx] = "u" if k < nu else "c" if k < nu + nc else "f"
+        self.scan = (self.scan + 7) % n
+        out = []
+        for r in range(rows):
+            cells = []
+            for x in range(cols):
+                i = r * cols + x
+                tgt = target[i]
+                if self.state[i] != tgt and random.random() < 0.35:
+                    self.state[i] = tgt
+                    cells.append(("▒", BR)); continue
+                s = self.state[i]
+                hot = abs(i - self.scan) < 2
+                if s == "u":
+                    cells.append(("█", BR if hot else V))
+                elif s == "c":
+                    cells.append(("▓", BR if hot else mix(CY, PANEL, 0.35)))
+                else:
+                    cells.append(("░" if not hot else "▒", LINE if not hot else DIM))
+            out.append(runs(cells))
+        sw = m["SwapTotal"] - m["SwapFree"]
+        out.append("")
+        out.append(span(V, "█") + span(DIM, " used ") + span(TXT, f"{used / 2**30:.1f}G ")
+                   + span(CY, "▓") + span(DIM, " cache ") + span(TXT, f"{cache / 2**30:.1f}G ")
+                   + span(LINE, "░") + span(DIM, " free ") + span(MG if sw > 2**28 else DIM, f"swp {sw / 2**30:.1f}G"))
+        self.status = span(heat(used / tot * 100), f"{used / tot * 100:.0f}%", True) + span(DIM, f" of {tot / 2**30:.1f}G")
+        self.grid(cr, out)
+
+
+# ── procs ────────────────────────────────────────────────────────────────
+class Procs(Pane):
+    title = "PROCS"
+    fps = 6
+
+    def __init__(self, *a, **k):
+        self.shown = {}
+        super().__init__(*a, **k)
+
+    def render(self, cr):
+        procs = DATA.procs[: self.rows - 1]
+        bw = self.cols - 26
+        rows = [span(DIM, f"{'pid':>6} {'name':<13} {'cpu':>5} load")]
+        for cpu, rss, name, pid in procs:
+            cur = self.shown.get(pid, 0)
+            cur += (cpu - cur) * 0.35
+            self.shown[pid] = cur
+            n = cur / 100 * bw
+            full = int(n)
+            frac = " ▏▎▍▌▋▊▉"[int((n - full) * 8)] if full < bw else ""
+            rows.append(span(DIM, f"{pid:>6} ") + span(BR if cur > 20 else TXT, esc(f"{name[:13]:<13}"))
+                        + span(heat(cur), f" {cur:4.1f} ") + span(heat(cur), "█" * min(full, bw) + frac)
+                        + span(LINE, "·" * max(0, bw - full - 1)))
+        self.status = span(DIM, f"{len(os.listdir('/proc'))} entries")
+        self.grid(cr, rows)
+
+
+# ── journal ──────────────────────────────────────────────────────────────
+class Journal(Pane):
+    title = "JOURNAL"
+    fps = 10
+
+    def tick(self):
+        # FAST: only animate while a line is still typing out / fresh
+        j = DATA.journal
+        busy = bool(j) and time.time() - j[-1][4] < 3.0
+        self.frame += 1
+        if busy or self.frame % 10 == 0:
+            self.da.queue_draw()
+
+    def render(self, cr):
+        lines = list(DATA.journal)[-(self.rows):]
+        rows = []
+        now = time.time()
+        for i, (ts, prio, ident, msg, arrived) in enumerate(lines):
+            col = MG if prio <= 3 else AM if prio == 4 else TXT if prio <= 5 else mix(TXT, DIM, 0.4) if prio == 6 else DIM
+            body = f"{ident[:12]:>12} {msg}"
+            age = now - arrived
+            reveal = int(age * 140)
+            vis = body[: min(len(body), reveal)][: self.cols - 9]
+            cursor = span(V, "▌") if reveal < len(body) and i == len(lines) - 1 else ""
+            new = age < 2.5
+            rows.append(span(CY if new else DIM, ts) + " " + span(V if new else mix(V, DIM, 0.5), esc(vis[:12]))
+                        + span(BR if new else col, esc(vis[12:])) + cursor)
+        while len(rows) < self.rows:
+            rows.insert(0, "")
+        self.status = span(DIM, "seq ") + span(V, f"{DATA.journal_seq}")
+        self.grid(cr, rows)
+
+
+PANES = {"clock": Clock, "cores": Cores, "torus": Torus, "radar": Radar,
+         "life": Life, "memmap": MemMap, "procs": Procs, "journal": Journal}
+
+
+def layout():
+    """Positions in logical px. Default tuned for 1200x800 (Surface Go 3 @1.6)."""
+    scr = Gdk.Screen.get_default()
+    mon = scr.get_display().get_monitor(0).get_geometry()
+    W, H = mon.width, mon.height
+    m = 14
+    colw = min(300, int(W * 0.25))
+    rcol = min(300, int(W * 0.25))
+    cw = W - colw - rcol - 4 * m           # centre width
+    return {
+        "clock":   (m, m, colw, 122, "tl"),
+        "cores":   (m, m + 136, colw, 176, "tl"),
+        "memmap":  (m, m + 326, colw, 118, "tl"),
+        "procs":   (m, m, colw, max(110, H - 54 - m - 458 - m), "bl"),
+        "radar":   (m, m, rcol, 206, "tr"),
+        "life":    (m, m + 220, rcol, 186, "tr"),
+        "torus":   (colw + 2 * m + (cw - min(cw, 330)) // 2, m + 34, min(cw, 330), 246, "tl"),
+        "journal": (colw + 2 * m, m, W - colw - 3 * m, 132, "bl"),
+    }
+
+
+def main():
+    global DATA
+    DATA = Data()
+    watch_sway()
+    css = Gtk.CssProvider()
+    css.load_from_data(b"window, window > * { background: transparent; }")
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, 800)
+    want = os.environ.get("NS_GLYPHS")
+    want = set(want.split(",")) if want else set(PANES)
+    panes = []
+    for name, (x, y, w, h, anc) in layout().items():
+        if name in want:
+            panes.append(PANES[name](x, y, w, h, anc))
+    state = {"visible": True, "n": 0}
+
+    def tick():
+        state["n"] += 1
+        if not state["visible"]:
+            return True
+        for p in panes:
+            div = max(1, round(10 / p.fps))
+            if state["n"] % div == 0:
+                if COVERED and state["n"] % 20:     # covered: crawl at 0.5 fps
+                    continue
+                p.tick()
+        return True
+    GLib.timeout_add(100, tick)
+    if PROF is not None:
+        def dump():
+            for k, v in sorted(PROF.items(), key=lambda kv: -sum(kv[1])):
+                print(f"{k:14s} n={len(v):3d} avg={1000*sum(v)/len(v):5.1f}ms tot={1000*sum(v):6.0f}ms", file=sys.stderr)
+            print("--", file=sys.stderr); PROF.clear(); return True
+        GLib.timeout_add_seconds(5, dump)
+
+    def toggle(*_):
+        state["visible"] = not state["visible"]
+        for p in panes:
+            p.set_visible(state["visible"])
+        return True
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, toggle)
+
+    def quit_(*_):
+        Gtk.main_quit()
+        return False
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_)
+    try:
+        Gtk.main()
+    finally:
+        try:
+            os.unlink(PIDFILE)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

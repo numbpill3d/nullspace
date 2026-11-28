@@ -1,0 +1,110 @@
+/* NULLSPACE // 1-BIT — ink on black, bayer grain instead of glow.
+   Purple (#7b3fe4) appears ONLY on urgent workspaces and a critical battery.
+   Dither tiles: ~/.config/nullspace/dither/  Palette: ~/.config/nullspace/PALETTE */
+* {
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 11.5px;
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+}
+
+window#waybar {
+  background: rgba(0, 0, 0, 0.92);
+  color: #a6a6a6;
+}
+window#waybar.ns-top    { border-bottom: 1px dotted #3a3a3a; }
+window#waybar.ns-bottom {
+  border-top: 1px dotted #3a3a3a;
+  background-color: #000000;
+  background-image: url("/home/scorn/.config/nullspace/dither/d12.png");
+  background-repeat: repeat;
+}
+window#waybar.ns-bottom * { font-size: 10.5px; }
+
+tooltip {
+  background: #000000;
+  border: 1px solid #5a5a5a;
+}
+tooltip label { color: #a6a6a6; padding: 6px 8px; font-size: 11px; }
+
+#custom-sigil {
+  padding: 0 12px;
+  color: #e6e6e6;
+  background-color: #000000;
+  background-image: url("/home/scorn/.config/nullspace/dither/d25.png");
+  font-size: 13px;
+}
+#custom-sigil:hover { background-image: url("/home/scorn/.config/nullspace/dither/d50.png"); }
+
+#workspaces { margin-left: 4px; }
+#workspaces button {
+  padding: 0 9px;
+  color: #5a5a5a;
+  background: transparent;
+  border-bottom: 2px solid transparent;
+}
+#workspaces button:hover {
+  color: #e6e6e6;
+  background: #101010;
+  box-shadow: none;
+  text-shadow: none;
+  border-bottom: 2px dotted #5a5a5a;
+}
+#workspaces button.empty { color: #2e2e2e; }
+#workspaces button.visible { color: #a6a6a6; }
+#workspaces button.focused {
+  color: #f2f2f2;
+  background-color: #000000;
+  background-image: url("/home/scorn/.config/nullspace/dither/d25.png");
+  border-bottom: 2px solid #d0d0d0;
+}
+/* the one place purple lives on the bar */
+#workspaces button.urgent {
+  color: #f2f2f2;
+  background: #3a1a78;
+  border-bottom: 2px solid #7b3fe4;
+}
+
+#mode { padding: 0; margin-left: 6px; }
+#scratchpad { color: #8c8c8c; padding: 0 9px; }
+#window { color: #a6a6a6; font-weight: bold; }
+window#waybar.empty #window { color: #2e2e2e; }
+
+/* right-side telemetry cells: a grain tick on top instead of colour */
+#custom-cpu, #custom-mem, #custom-temp, #custom-net, #pulseaudio, #custom-bat, #clock {
+  padding: 0 10px;
+  margin: 0 1px;
+  background: transparent;
+  border-top: 2px dotted #262626;
+}
+#custom-cpu:hover, #custom-mem:hover, #custom-temp:hover, #custom-net:hover,
+#pulseaudio:hover, #custom-bat:hover, #clock:hover {
+  background-image: url("/home/scorn/.config/nullspace/dither/d12.png");
+  border-top: 2px dotted #8c8c8c;
+}
+#custom-cpu.warm, #custom-mem.warm { border-top: 2px dotted #8c8c8c; }
+#custom-cpu.hot, #custom-mem.hot, #custom-temp.hot {
+  border-top: 2px solid #e6e6e6;
+  background-image: url("/home/scorn/.config/nullspace/dither/d25.png");
+}
+#custom-net.off { border-top: 2px solid #e6e6e6; }
+#pulseaudio { color: #a6a6a6; }
+#pulseaudio.muted { color: #5a5a5a; }
+#custom-bat.charging { border-top: 2px dotted #d0d0d0; }
+#custom-bat.warning  { border-top: 2px solid #d0d0d0; }
+#custom-bat.critical { border-top: 2px solid #7b3fe4; }
+#clock {
+  color: #f2f2f2;
+  background-color: #000000;
+  background-image: url("/home/scorn/.config/nullspace/dither/d25.png");
+  border-top: 2px solid #8c8c8c;
+  padding: 0 12px;
+  margin-right: 0;
+}
+#tray { padding: 0 8px; }
+
+/* bottom strip */
+#custom-ticker { padding: 0 10px; color: #5a5a5a; }
+#custom-ecg { padding: 0 10px; }
+#custom-disk, #custom-load { padding: 0 10px; color: #a6a6a6; border-left: 1px dotted #3a3a3a; }

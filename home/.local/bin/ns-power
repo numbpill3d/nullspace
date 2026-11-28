@@ -1,0 +1,11 @@
+#!/bin/bash
+# Mod+Shift+E : session menu.
+pick=$(printf 'lock\nlogout\nsuspend\nreboot\npoweroff\n' |
+  fuzzel --config "$HOME/.config/nullspace/fuzzel.ini" --dmenu --prompt "exit > " --lines 5 --width 24)
+case "$pick" in
+  lock)     ~/.local/bin/ns-lock ;;
+  logout)   swaymsg exit ;;
+  suspend)  systemctl suspend ;;
+  reboot)   systemctl reboot ;;
+  poweroff) systemctl poweroff ;;
+esac

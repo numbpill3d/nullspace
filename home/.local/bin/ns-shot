@@ -1,0 +1,6 @@
+#!/bin/bash
+# Print / Mod+Shift+S : select a region → ~/Pictures/Screenshots + clipboard.
+dir="$HOME/Pictures/Screenshots"; mkdir -p "$dir"
+f="$dir/$(date +%F_%H%M%S).png"
+geo=$(slurp -b 000000aa -c 7c3aedff -s 7c3aed14 -w 1) || exit 0
+grim -g "$geo" "$f" && wl-copy < "$f" && notify-send -a nullspace "shot" "${f/#$HOME/\~}"

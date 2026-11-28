@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""NULLSPACE // 1-BIT — live data feeds for waybar (custom modules, JSON lines).
+
+  ns-bar cpu | mem | net | bat | temp | disk | load | ecg | ticker | sigil
+Each mode loops forever and prints one JSON object per tick.
+"""
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from collections import deque
+
+try:
+    os.nice(10)          # FAST: bar feeds yield to real apps
+except OSError:
+    pass
+
+# 1-BIT: ink on black. OMEN (purple) is reserved for critical states only.
+V, CY, MG, AM, LI = "#d0d0d0", "#8c8c8c", "#f5f5f5", "#c0c0c0", "#dcdcdc"
+DIM, TXT, BR, LINE = "#5a5a5a", "#a6a6a6", "#e6e6e6", "#262626"
+OMEN = "#7b3fe4"
+SPARK = " ▁▂▃▄▅▆▇█"
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def c(col, s, bold=False):
+    b = ' weight="bold"' if bold else ""
+    return f'<span color="{col}"{b}>{s}</span>'
+
+
+def heat(p):
+    return DIM if p < 40 else TXT if p < 75 else BR
+
+
+def spark(hist, top=100.0, color=True):
+    out = []
+    for v in hist:
+        i = max(0, min(8, int(round(v / top * 8)))) if top else 0
+        ch = SPARK[i] if i else "▁"
+        out.append(c(heat(v / top * 100 if top else 0), ch) if color else ch)
+    return "".join(out)
+
+
+def bar(p, w=10, fill="█", empty="░", col=None):
+    n = max(0, min(w, int(round(p / 100 * w))))
+    return c(col or heat(p), fill * n) + c(LINE, empty * (w - n))
+
+
+def human(n, unit="B"):
+    for u in ("", "K", "M", "G", "T"):
+        if abs(n) < 1024:
+            return f"{n:4.0f}B" if u == "" else f"{n:4.1f}{u}"
+        n /= 1024
+    return f"{n:.1f}P"
+
+
+def emit(text, tooltip="", cls="", pct=0):
+    print(json.dumps({"text": text, "tooltip": tooltip, "class": cls,
+                      "percentage": int(pct)}), flush=True)
+
+
+def tt(lines):
+    return "<tt>" + "\n".join(lines) + "</tt>"
+
+
+def head(title, sub=""):
+    return c(DIM, "▓▒░ ", True) + c(BR, title, True) + (c(DIM, "  " + sub) if sub else "")
+
+
+# ── /proc helpers ────────────────────────────────────────────────────────
+def cpu_times():
+    rows = {}
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("cpu"):
+                p = line.split()
+                vals = list(map(int, p[1:]))
+                idle = vals[3] + vals[4]
+                rows[p[0]] = (sum(vals), idle)
+    return rows
+
+
+def proc_ticks():
+    out = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                s = f.read()
+            name = s[s.index("(") + 1:s.rindex(")")]
+            rest = s[s.rindex(")") + 2:].split()
+            out[int(d)] = (name, int(rest[11]) + int(rest[12]), int(rest[21]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+def meminfo():
+    m = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":")
+            m[k] = int(v.split()[0]) * 1024
+    return m
+
+
+# ── modes ────────────────────────────────────────────────────────────────
+def mode_cpu():
+    hist = deque([0] * 8, maxlen=8)
+    prev, pprev = cpu_times(), proc_ticks()
+    page = os.sysconf("SC_PAGE_SIZE")
+    while True:
+        time.sleep(2)
+        cur, pcur = cpu_times(), proc_ticks()
+        pct = {}
+        for k, (tot, idle) in cur.items():
+            dt, di = tot - prev[k][0], idle - prev[k][1]
+            pct[k] = 100 * (1 - di / dt) if dt else 0
+        total_dt = (cur["cpu"][0] - prev["cpu"][0]) or 1
+        prev = cur
+        hist.append(pct["cpu"])
+        ncpu = len(cur) - 1
+        procs = []
+        for pid, (name, t, _rss) in pcur.items():
+            if pid in pprev:
+                d = t - pprev[pid][1]
+                if d > 0:
+                    procs.append((d / total_dt * 100 * ncpu, name, pid))
+        pprev = pcur
+        procs.sort(reverse=True)
+        try:
+            freq = [int(open(p).read()) / 1e6 for p in
+                    glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")]
+            fq = f"{sum(freq) / len(freq):.2f}GHz" if freq else ""
+        except OSError:
+            fq = ""
+        la = open("/proc/loadavg").read().split()
+        lines = [head("CPU", f"{ncpu} threads  {fq}"), ""]
+        for i in range(ncpu):
+            p = pct.get(f"cpu{i}", 0)
+            lines.append(c(DIM, f" core{i} ") + bar(p, 18) + c(TXT, f" {p:3.0f}%"))
+        lines += ["", c(DIM, " load  ") + c(TXT, f"{la[0]}  {la[1]}  {la[2]}")
+                  + c(DIM, f"   tasks {la[3]}"), "", c(DIM, " ▸ hungriest")]
+        for p, name, pid in procs[:6]:
+            lines.append(c(DIM, f"   {pid:>6} ") + c(TXT, f"{esc(name)[:16]:<16}") + c(heat(p), f"{p:5.1f}%"))
+        p = pct["cpu"]
+        cls = "hot" if p > 75 else "warm" if p > 40 else "cool"
+        emit(c(DIM, " ") + spark(hist) + c(heat(p), f" {p:2.0f}%", True), tt(lines), cls, p)
+
+
+def mode_mem():
+    while True:
+        m = meminfo()
+        tot, av = m["MemTotal"], m["MemAvailable"]
+        used = tot - av
+        p = used / tot * 100
+        cache = m.get("Cached", 0) + m.get("Buffers", 0)
+        sw = m["SwapTotal"] - m["SwapFree"]
+        procs = []
+        for pid, (name, _t, rss) in proc_ticks().items():
+            procs.append((rss * 4096, name, pid))
+        procs.sort(reverse=True)
+        n = int(round(p / 100 * 6))
+        txt = c(DIM, " ") + c(heat(p), "▰" * n) + c(LINE, "▱" * (6 - n)) + c(TXT, f" {used / 2**30:.1f}G", True)
+        lines = [head("MEMORY", f"{tot / 2**30:.1f}G total"), "",
+                 c(DIM, " used   ") + bar(p, 22) + c(TXT, f" {human(used)}"),
+                 c(DIM, " cache  ") + bar(cache / tot * 100, 22, col=V) + c(TXT, f" {human(cache)}"),
+                 c(DIM, " swap   ") + bar(sw / max(m["SwapTotal"], 1) * 100, 22, col=MG) + c(TXT, f" {human(sw)}"),
+                 "", c(DIM, " ▸ heaviest")]
+        for rss, name, pid in procs[:6]:
+            lines.append(c(DIM, f"   {pid:>6} ") + c(TXT, f"{esc(name)[:16]:<16}") + c(CY, human(rss)))
+        emit(txt, tt(lines), "hot" if p > 85 else "warm" if p > 60 else "cool", p)
+        time.sleep(4)
+
+
+def net_iface():
+    try:
+        with open("/proc/net/route") as f:
+            for line in list(f)[1:]:
+                p = line.split()
+                if p[1] == "00000000":
+                    return p[0]
+    except OSError:
+        pass
+    return None
+
+
+def net_bytes(iface):
+    with open("/proc/net/dev") as f:
+        for line in f:
+            if line.strip().startswith(iface + ":"):
+                p = line.split(":")[1].split()
+                return int(p[0]), int(p[8])
+    return 0, 0
+
+
+def conn_count():
+    n = 0
+    for fn in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(fn) as f:
+                n += sum(1 for line in list(f)[1:] if line.split()[3] == "01")
+        except OSError:
+            pass
+    return n
+
+
+def mode_net():
+    rx_h, tx_h = deque([0] * 6, maxlen=6), deque([0] * 6, maxlen=6)
+    last = None
+    while True:
+        iface = net_iface()
+        if not iface:
+            emit(c(BR, "󰖪 ") + c(DIM, "offline"), tt([head("NETWORK"), "", c(TXT, " no default route")]), "off")
+            last = None
+            time.sleep(3)
+            continue
+        rx, tx = net_bytes(iface)
+        now = time.time()
+        if last and last[0] == iface:
+            dt = now - last[3]
+            rx_h.append(max(0, (rx - last[1]) / dt))
+            tx_h.append(max(0, (tx - last[2]) / dt))
+        last = (iface, rx, tx, now)
+        top = max(max(rx_h), max(tx_h), 16 * 1024)
+        ssid = ""
+        if iface.startswith("w"):
+            try:
+                ssid = subprocess.run(["iw", "dev", iface, "link"], capture_output=True, text=True,
+                                      timeout=2).stdout
+                m = re.search(r"SSID: (.+)", ssid)
+                sig = re.search(r"signal: (-?\d+)", ssid)
+                ssid = (m.group(1) if m else "") + (f"  {sig.group(1)}dBm" if sig else "")
+            except Exception:
+                ssid = ""
+        try:
+            ip = subprocess.run(["ip", "-4", "-o", "addr", "show", iface], capture_output=True,
+                                text=True, timeout=2).stdout.split()[3]
+        except Exception:
+            ip = "?"
+        icon = "󰖩" if iface.startswith("w") else "󰈀"
+        txt = (c(CY, icon + " ") + c(CY, "↓") + spark([v / top * 100 for v in rx_h], color=False)
+               + c(TXT, f"{human(rx_h[-1]).strip():>5}") + " " + c(V, "↑")
+               + c(TXT, f"{human(tx_h[-1]).strip():>5}"))
+        lines = [head("NETWORK", iface), "",
+                 c(DIM, " link   ") + c(TXT, esc(ssid or iface)),
+                 c(DIM, " addr   ") + c(TXT, ip),
+                 c(DIM, " host   ") + c(TXT, socket.gethostname()),
+                 c(DIM, " tcp    ") + c(CY, f"{conn_count()} established"), "",
+                 c(DIM, " down   ") + c(CY, spark([v / top * 100 for v in rx_h], color=False)) + c(TXT, f"  {human(rx_h[-1])}/s"),
+                 c(DIM, " up     ") + c(V, spark([v / top * 100 for v in tx_h], color=False)) + c(TXT, f"  {human(tx_h[-1])}/s"),
+                 c(DIM, " total  ") + c(TXT, f"↓{human(rx)} ↑{human(tx)}"), "",
+                 c(DIM, " click: connections · right: netstat in terminal")]
+        emit(txt, tt(lines), "on")
+        time.sleep(2)
+
+
+def mode_bat():
+    bats = [b for b in glob.glob("/sys/class/power_supply/BAT*")]
+    if not bats:
+        emit("")
+        while True:
+            time.sleep(3600)
+    b = bats[0]
+    rd = lambda k, d="": open(f"{b}/{k}").read().strip() if os.path.exists(f"{b}/{k}") else d
+    frame = 0
+    while True:
+        cap = int(rd("capacity", "0"))
+        st = rd("status", "Unknown")
+        pw = int(rd("power_now", "0") or 0) / 1e6
+        if not pw:
+            pw = int(rd("current_now", "0") or 0) * int(rd("voltage_now", "0") or 0) / 1e12
+        en, ef = int(rd("energy_now", "0") or 0), int(rd("energy_full", "0") or 0)
+        ed = int(rd("energy_full_design", "0") or 0)
+        charging = st == "Charging"
+        n = int(round(cap / 20))
+        if charging:
+            frame = (frame + 1) % 6
+            n = min(5, max(n, frame))
+        col = BR if charging else OMEN if cap <= 12 else BR if cap <= 25 else TXT
+        txt = c(DIM, "[") + c(col, "■" * n) + c(LINE, "□" * (5 - n)) + c(DIM, "]") + c(col, f" {cap}%", True) + (c(BR, " ϟ") if charging else "")
+        eta = ""
+        if pw > 0.1 and en:
+            hrs = (ef - en) / 1e6 / pw if charging else en / 1e6 / pw
+            eta = f"{int(hrs)}h{int(hrs * 60 % 60):02d}m {'to full' if charging else 'left'}"
+        lines = [head("BATTERY", st.lower()), "",
+                 c(DIM, " charge ") + bar(cap, 20, col=col) + c(TXT, f" {cap}%"),
+                 c(DIM, " draw   ") + c(TXT, f"{pw:.1f} W"),
+                 c(DIM, " eta    ") + c(TXT, eta or "—")]
+        if ed:
+            lines.append(c(DIM, " health ") + c(TXT, f"{ef / ed * 100:.0f}% of design"))
+        cls = "charging" if charging else "critical" if cap <= 12 else "warning" if cap <= 25 else "ok"
+        emit(txt, tt(lines), cls, cap)
+        time.sleep(1 if charging else 15)
+
+
+def mode_temp():
+    while True:
+        temps = []
+        for z in glob.glob("/sys/class/hwmon/hwmon*/temp*_input"):
+            try:
+                t = int(open(z).read()) / 1000
+                name = open(os.path.join(os.path.dirname(z), "name")).read().strip()
+                lab = z.replace("_input", "_label")
+                lab = open(lab).read().strip() if os.path.exists(lab) else os.path.basename(z)[:-6]
+                if 0 < t < 130:
+                    temps.append((t, name, lab))
+            except (OSError, ValueError):
+                pass
+        temps.sort(reverse=True)
+        hi = temps[0][0] if temps else 0
+        p = max(0, min(100, (hi - 30) / 60 * 100))
+        th = "" if hi < 55 else "" if hi < 70 else "" if hi < 85 else ""
+        lines = [head("THERMAL"), ""]
+        for t, name, lab in temps[:8]:
+            q = max(0, min(100, (t - 30) / 60 * 100))
+            lines.append(c(DIM, f" {name[:10]:<10} {lab[:10]:<10}") + bar(q, 12) + c(heat(q), f" {t:4.0f}°"))
+        emit(c(heat(p), th) + c(TXT, f" {hi:.0f}°"), tt(lines), "hot" if hi > 85 else "", p)
+        time.sleep(5)
+
+
+def mode_disk():
+    while True:
+        lines = [head("STORAGE"), ""]
+        root = None
+        for line in open("/proc/mounts"):
+            dev, mnt, fs = line.split()[:3]
+            if not dev.startswith("/dev/") or mnt.startswith("/boot") and fs == "vfat" and False:
+                continue
+            try:
+                s = os.statvfs(mnt)
+            except OSError:
+                continue
+            tot = s.f_blocks * s.f_frsize
+            if not tot:
+                continue
+            used = tot - s.f_bavail * s.f_frsize
+            p = used / tot * 100
+            if mnt == "/":
+                root = p
+            lines.append(c(DIM, f" {mnt[:14]:<14}") + bar(p, 14) + c(TXT, f" {human(used)}/{human(tot)}"))
+        root = root or 0
+        emit(c(heat(root), "󰋊") + c(TXT, f" {root:.0f}%"), tt(lines), "", root)
+        time.sleep(60)
+
+
+def mode_load():
+    while True:
+        la = open("/proc/loadavg").read().split()
+        up = float(open("/proc/uptime").read().split()[0])
+        d, h, m = int(up // 86400), int(up % 86400 // 3600), int(up % 3600 // 60)
+        ut = (f"{d}d" if d else "") + f"{h}h{m:02d}m"
+        txt = c(DIM, "load ") + c(TXT, la[0]) + c(DIM, " · up ") + c(TXT, ut) + c(DIM, " · procs ") + c(TXT, la[3].split("/")[1])
+        lines = [head("SYSTEM", os.uname().release), "",
+                 c(DIM, " load 1/5/15  ") + c(TXT, " ".join(la[:3])),
+                 c(DIM, " uptime       ") + c(TXT, ut),
+                 c(DIM, " kernel       ") + c(TXT, os.uname().release),
+                 c(DIM, " host         ") + c(TXT, socket.gethostname())]
+        emit(txt, tt(lines))
+        time.sleep(10)
+
+
+def mode_ecg():
+    """A heartbeat line that beats faster and harder when the CPU works."""
+    W = 28
+    line = deque(["─"] * W, maxlen=W)
+    beat = ["─", "╮", "│", "╰", "╭", "╯", "─"]
+    prev = cpu_times()["cpu"]
+    load, t, acc = 0.0, 0, 0.0
+    while True:
+        time.sleep(0.24)
+        t += 1
+        if t % 4 == 0:
+            cur = cpu_times()["cpu"]
+            dt, di = cur[0] - prev[0], cur[1] - prev[1]
+            load = 100 * (1 - di / dt) if dt else 0
+            prev = cur
+        acc += 0.08 + load / 100 * 0.5
+        if acc >= 1:
+            acc = 0
+            spike = ["╱", "╲"] if load < 40 else ["╱", "▲", "╲"] if load < 75 else ["╱", "█", "▼", "╲"]
+            for s in spike:
+                line.append(s)
+        else:
+            line.append("─" if t % 9 else "·")
+        col = heat(load)
+        s = "".join(line)
+        emit(c(LINE, "♥ ") + c(col, s[:-4]) + c(BR, s[-4:], True),
+             tt([head("PULSE"), "", c(DIM, " beat rate follows total CPU load"),
+                 c(DIM, " now ") + c(col, f"{load:.0f}%")]), "", load)
+
+
+def mode_ticker():
+    """journald scrolled past like a stock ticker."""
+    W = 70
+    p = subprocess.Popen(["journalctl", "-f", "-n", "12", "-o", "short", "--no-hostname", "-q"],
+                         stdout=subprocess.PIPE, text=True, bufsize=1)
+    os.set_blocking(p.stdout.fileno(), False)
+    tape = ""
+    pos = 0
+    recent = deque(maxlen=12)
+    while True:
+        try:
+            while True:
+                line = p.stdout.readline()
+                if not line:
+                    break
+                line = re.sub(r"^\w{3} \d+ ", "", line.strip())
+                recent.append(line)
+                tape += "  ░▒▓ " + line
+        except (IOError, TypeError):
+            pass
+        if len(tape) < W + 1:
+            tape += "  ░▒▓ nullspace idle " + time.strftime("%H:%M:%S")
+        win = tape[pos:pos + W]
+        pos += 1
+        if pos > 2000:
+            tape, pos = tape[pos:], 0
+        m = re.match(r"(.*?)(\d\d:\d\d:\d\d)(.*)", win)
+        txt = c(DIM, "░▒▓ ") + c(DIM, esc(win))
+        lines = [head("JOURNAL", "last 12 lines"), ""] + [
+            c(DIM, " " + esc(l[:8])) + c(TXT, esc(l[8:90])) for l in recent]
+        emit(txt, tt(lines))
+        time.sleep(0.25)
+
+
+def mode_sigil():
+    frames = ["░", "▒", "▓", "█", "▓", "▒"]
+    i = 0
+    while True:
+        emit(frames[i % len(frames)], tt([head("NULLSPACE // 1-BIT"), "",
+             c(TXT, " Mod+/") + c(DIM, "   cheat sheet"),
+             c(TXT, " Mod+D") + c(DIM, "   toggle desktop widgets"),
+             c(TXT, " Mod+Shift+D") + c(DIM, " restart widgets")]), "")
+        i += 1
+        time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    fn = globals().get("mode_" + mode)
+    if not fn:
+        sys.exit(__doc__)
+    try:
+        fn()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass

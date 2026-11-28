@@ -1,0 +1,11 @@
+#!/bin/bash
+# NULLSPACE // 1-BIT lock: dithered wallpaper, grey ring. Purple only on a wrong password.
+pidof swaylock >/dev/null && exit 0
+exec swaylock -f -e -i "$HOME/.config/nullspace/wallpaper.png" -s fill -c 000000 \
+  --font "JetBrainsMono Nerd Font" --font-size 16 --indicator-radius 90 --indicator-thickness 4 \
+  --inside-color 000000ee --inside-clear-color 000000ee --inside-ver-color 000000ee --inside-wrong-color 000000ee \
+  --ring-color 262626ff --ring-clear-color 5a5a5aff --ring-ver-color d0d0d0ff --ring-wrong-color 7b3fe4ff \
+  --key-hl-color e6e6e6ff --bs-hl-color 5a5a5aff --separator-color 00000000 \
+  --line-color 00000000 --line-clear-color 00000000 --line-ver-color 00000000 --line-wrong-color 00000000 \
+  --text-color a6a6a6ff --text-clear-color 5a5a5aff --text-ver-color e6e6e6ff --text-wrong-color 7b3fe4ff \
+  --layout-bg-color 00000000 --layout-text-color 5a5a5aff --hide-keyboard-layout

@@ -1,0 +1,97 @@
+// NULLSPACE // 1-BIT — top HUD + bottom telemetry strip.
+[
+{
+  "name": "ns-top",
+  "layer": "top",
+  "position": "top",
+  "height": 28,
+  "spacing": 0,
+  "modules-left": ["custom/sigil", "sway/workspaces", "sway/mode", "sway/scratchpad"],
+  "modules-center": ["sway/window"],
+  "modules-right": ["custom/cpu", "custom/mem", "custom/temp", "custom/net", "pulseaudio", "custom/bat", "clock", "tray"],
+
+  "custom/sigil": {
+    "exec": "/home/scorn/.local/bin/ns-bar sigil", "return-type": "json",
+    "on-click": "/home/scorn/.local/bin/ns-welcome",
+    "on-click-right": "/home/scorn/.local/bin/ns-glyphs toggle"
+  },
+  "sway/workspaces": {
+    "format": "<span color='#3a3a3a'>{index}</span> {icon}{windows}",
+    "format-icons": {
+      "1:sh": "󰆍", "2:src": "", "3:www": "󰖟", "4:net": "󰛳", "5:ops": "󰒓",
+      "6:log": "󰌱", "7:lab": "󰂓", "8:vm": "󰍹", "9:tmp": "󰉋", "10:null": "∅",
+      "urgent": "", "default": "◇"
+    },
+    "window-format": "<span size='small'>{name}</span>",
+    "window-rewrite-default": "·",
+    "window-rewrite": {
+      "class<foot>": "", "class<ns-drop>": "",
+      "class<firefox>|class<firefox>": "󰈹", "class<chromium>|class<Chromium>": "",
+      "class<code>|class<Code>|class<code-oss>": "󰨞", "class<org.wireshark.Wireshark>": "󰛳",
+      "class<pavucontrol>|class<org.pulseaudio.pavucontrol>": "󰕾",
+      "title<.*vim.*>": "", "title<.*btop.*>": "󰓅", "class<thunar>|class<org.gnome.Nautilus>": "󰉋"
+    },
+    "disable-scroll-wraparound": true,
+    "all-outputs": true,
+    "persistent-workspaces": { "1:sh": [], "2:src": [], "3:www": [], "4:net": [], "5:ops": [] }
+  },
+  "sway/mode": { "format": "<span color='#000000' background='#d0d0d0'> ▓ {} </span>" },
+  "sway/scratchpad": {
+    "format": "󰘔 {count}",
+    "show-empty": false,
+    "tooltip-format": "{app}: {title}"
+  },
+  "sway/window": {
+    "format": "<span color='#5a5a5a'>░</span> {title}",
+    "max-length": 46,
+    "rewrite": { "": "<span color='#2e2e2e'>░ void</span>" }
+  },
+  "custom/cpu":  { "exec": "/home/scorn/.local/bin/ns-bar cpu",  "return-type": "json", "on-click": "foot -c /home/scorn/.config/nullspace/foot.ini -e btop" },
+  "custom/mem":  { "exec": "/home/scorn/.local/bin/ns-bar mem",  "return-type": "json", "on-click": "foot -c /home/scorn/.config/nullspace/foot.ini -e btop" },
+  "custom/temp": { "exec": "/home/scorn/.local/bin/ns-bar temp", "return-type": "json" },
+  "custom/net":  { "exec": "/home/scorn/.local/bin/ns-bar net",  "return-type": "json",
+                   "on-click": "nm-connection-editor",
+                   "on-click-right": "foot -c /home/scorn/.config/nullspace/foot.ini -H -e ss -tunap" },
+  "custom/bat":  { "exec": "/home/scorn/.local/bin/ns-bar bat",  "return-type": "json" },
+  "pulseaudio": {
+    "format": "{icon} {volume}",
+    "format-muted": "󰝟 --",
+    "format-icons": { "default": ["󰕿", "󰖀", "󰕾"], "headphone": "󰋋" },
+    "tooltip-format": "{desc}\n{volume}%",
+    "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+    "on-click-right": "pavucontrol",
+    "scroll-step": 5
+  },
+  "clock": {
+    "format": "<span color='#8c8c8c'>󰥔</span> <b>{0:%H:%M}</b><span color='#8c8c8c'>:{0:%S}</span>",
+    "interval": 1,
+    "tooltip-format": "<tt><span color='#5a5a5a'>▓▒░</span> <b>{:%A %d %B %Y}</b>\n\n{calendar}</tt>",
+    "calendar": {
+      "mode": "month", "weeks-pos": "left",
+      "format": {
+        "months": "<span color='#e6e6e6'><b>{}</b></span>",
+        "weeks": "<span color='#3a3a3a'>w{}</span>",
+        "weekdays": "<span color='#5a5a5a'>{}</span>",
+        "days": "<span color='#a6a6a6'>{}</span>",
+        "today": "<span background='#e6e6e6' color='#000000'><b>{}</b></span>"
+      }
+    }
+  },
+  "tray": { "icon-size": 14, "spacing": 8 }
+},
+{
+  "name": "ns-bottom",
+  "layer": "top",
+  "position": "bottom",
+  "height": 24,
+  "spacing": 0,
+  "modules-left": ["custom/ticker"],
+  "modules-center": [],
+  "modules-right": ["custom/ecg", "custom/disk", "custom/load"],
+  "custom/ticker": { "exec": "/home/scorn/.local/bin/ns-bar ticker", "return-type": "json",
+                     "on-click": "foot -c /home/scorn/.config/nullspace/foot.ini -e journalctl -f" },
+  "custom/ecg":    { "exec": "/home/scorn/.local/bin/ns-bar ecg",    "return-type": "json" },
+  "custom/disk":   { "exec": "/home/scorn/.local/bin/ns-bar disk",   "return-type": "json" },
+  "custom/load":   { "exec": "/home/scorn/.local/bin/ns-bar load",   "return-type": "json" }
+}
+]

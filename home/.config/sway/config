@@ -1,0 +1,2 @@
+# plain "Sway" login entry → same NULLSPACE rice
+include ~/.config/nullspace/sway/config
